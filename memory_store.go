@@ -42,9 +42,12 @@ type MemoryStore struct {
 	ledgerByID      map[string]LedgerEntry
 	ledgerByOwner   map[string][]string
 	holdsByID       map[string]*storedHold
+	activeHolds     map[string]*storedHold
 	holdsByOwnerKey map[holdKey]string
 	outboxSeq       int64
 	outbox          map[int64]*storedOutbox
+	pendingOutbox   map[int64]*storedOutbox
+	failedOutbox    map[int64]*storedOutbox
 }
 
 // NewMemoryStore creates an empty race-free MemoryStore.
@@ -55,8 +58,11 @@ func NewMemoryStore() *MemoryStore {
 		ledgerByID:      make(map[string]LedgerEntry),
 		ledgerByOwner:   make(map[string][]string),
 		holdsByID:       make(map[string]*storedHold),
+		activeHolds:     make(map[string]*storedHold),
 		holdsByOwnerKey: make(map[holdKey]string),
 		outbox:          make(map[int64]*storedOutbox),
+		pendingOutbox:   make(map[int64]*storedOutbox),
+		failedOutbox:    make(map[int64]*storedOutbox),
 	}
 }
 
@@ -293,10 +299,12 @@ func (m *MemoryStore) CreateHold(_ context.Context, req HoldRequest, canonicalMe
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
-	m.holdsByID[holdID] = &storedHold{
+	stored := &storedHold{
 		hold:          hold,
 		canonicalMeta: canonicalMeta,
 	}
+	m.holdsByID[holdID] = stored
+	m.activeHolds[holdID] = stored
 	m.holdsByOwnerKey[hk] = holdID
 
 	return HoldResult{Hold: cloneHold(hold), Created: true}, nil
@@ -344,7 +352,11 @@ func (m *MemoryStore) SettleHold(_ context.Context, ownerID, holdID string, actu
 
 	switch stored.hold.Status {
 	case HoldSettled:
-		if actualAmount != nil && *actualAmount != stored.hold.Amount {
+		want := stored.hold.ReservedAmount
+		if actualAmount != nil {
+			want = *actualAmount
+		}
+		if want != stored.hold.Amount {
 			return Hold{}, LedgerEntry{}, ErrIdempotencyConflict
 		}
 		entry := m.ledgerByID[stored.settleEntryID]
@@ -382,6 +394,7 @@ func (m *MemoryStore) SettleHold(_ context.Context, ownerID, holdID string, actu
 	stored.hold.Status = HoldSettled
 	stored.hold.FinalizedAt = &fin
 	stored.hold.UpdatedAt = now
+	delete(m.activeHolds, holdID)
 
 	entry := LedgerEntry{
 		ID:              "led_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
@@ -413,7 +426,9 @@ func (m *MemoryStore) SettleHold(_ context.Context, ownerID, holdID string, actu
 		Attempts:      0,
 		NextAttemptAt: now,
 	}
-	m.outbox[ev.ID] = &storedOutbox{event: ev}
+	outRow := &storedOutbox{event: ev}
+	m.outbox[ev.ID] = outRow
+	m.pendingOutbox[ev.ID] = outRow
 
 	entry.Metadata = cloneMetadata(entry.Metadata)
 	return cloneHold(stored.hold), entry, nil
@@ -449,6 +464,7 @@ func (m *MemoryStore) ReleaseHold(_ context.Context, ownerID, holdID string, now
 	stored.hold.Status = HoldReleased
 	stored.hold.FinalizedAt = &fin
 	stored.hold.UpdatedAt = now
+	delete(m.activeHolds, holdID)
 	return cloneHold(stored.hold), nil
 }
 
@@ -457,7 +473,7 @@ func (m *MemoryStore) ReleaseExpiredHolds(_ context.Context, limit int, now time
 	defer m.mu.Unlock()
 
 	var candidates []*storedHold
-	for _, h := range m.holdsByID {
+	for _, h := range m.activeHolds {
 		if h.hold.Status == HoldReserved && !h.hold.ExpiresAt.After(now) {
 			candidates = append(candidates, h)
 		}
@@ -485,6 +501,7 @@ func (m *MemoryStore) ReleaseExpiredHolds(_ context.Context, limit int, now time
 		stored.hold.Status = HoldExpired
 		stored.hold.FinalizedAt = &fin
 		stored.hold.UpdatedAt = now
+		delete(m.activeHolds, stored.hold.ID)
 		released++
 	}
 	return released, nil
@@ -495,12 +512,27 @@ func (m *MemoryStore) ClaimOutbox(_ context.Context, batchSize, maxAttempts int,
 	defer m.mu.Unlock()
 
 	var ready []*storedOutbox
-	for _, row := range m.outbox {
-		if row.event.Status == OutboxPending &&
-			!row.event.NextAttemptAt.After(now) &&
-			row.event.Attempts < maxAttempts {
-			ready = append(ready, row)
+	for id, row := range m.pendingOutbox {
+		if row.event.Status != OutboxPending {
+			delete(m.pendingOutbox, id)
+			continue
 		}
+		if row.event.NextAttemptAt.After(now) {
+			continue
+		}
+		if row.event.Attempts >= maxAttempts {
+			// Dead-letter abandoned claims whose lease expired after reaching maxAttempts
+			// so they do not stay permanently pending and unredrivable.
+			row.event.Status = OutboxFailed
+			row.claimToken = ""
+			if row.event.LastError == "" {
+				row.event.LastError = "lease expired after max attempts without completion"
+			}
+			delete(m.pendingOutbox, id)
+			m.failedOutbox[id] = row
+			continue
+		}
+		ready = append(ready, row)
 	}
 	sort.Slice(ready, func(i, j int) bool {
 		if !ready[i].event.NextAttemptAt.Equal(ready[j].event.NextAttemptAt) {
@@ -528,7 +560,7 @@ func (m *MemoryStore) ClaimOutbox(_ context.Context, batchSize, maxAttempts int,
 func (m *MemoryStore) CompleteOutbox(_ context.Context, id int64, claimToken string, now time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	row, ok := m.outbox[id]
+	row, ok := m.pendingOutbox[id]
 	if !ok || row.event.Status != OutboxPending || row.claimToken != claimToken {
 		return false, nil
 	}
@@ -537,13 +569,15 @@ func (m *MemoryStore) CompleteOutbox(_ context.Context, id int64, claimToken str
 	row.event.SentAt = &sent
 	row.event.LastError = ""
 	row.claimToken = ""
+	delete(m.pendingOutbox, id)
+	delete(m.outbox, id)
 	return true, nil
 }
 
 func (m *MemoryStore) FailOutbox(_ context.Context, id int64, claimToken, errMsg string, maxAttempts int, backoffBase time.Duration, now time.Time) (bool, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	row, ok := m.outbox[id]
+	row, ok := m.pendingOutbox[id]
 	if !ok || row.event.Status != OutboxPending || row.claimToken != claimToken {
 		return false, false, nil
 	}
@@ -551,6 +585,8 @@ func (m *MemoryStore) FailOutbox(_ context.Context, id int64, claimToken, errMsg
 	row.event.LastError = errMsg
 	if row.event.Attempts >= maxAttempts {
 		row.event.Status = OutboxFailed
+		delete(m.pendingOutbox, id)
+		m.failedOutbox[id] = row
 		return true, true, nil
 	}
 	shift := row.event.Attempts - 1
@@ -571,7 +607,7 @@ func (m *MemoryStore) FailOutbox(_ context.Context, id int64, claimToken, errMsg
 func (m *MemoryStore) RedriveFailedOutbox(_ context.Context, id int64, now time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	row, ok := m.outbox[id]
+	row, ok := m.failedOutbox[id]
 	if !ok || row.event.Status != OutboxFailed {
 		return false, nil
 	}
@@ -579,21 +615,15 @@ func (m *MemoryStore) RedriveFailedOutbox(_ context.Context, id int64, now time.
 	row.event.Attempts = 0
 	row.event.NextAttemptAt = now
 	row.claimToken = ""
+	delete(m.failedOutbox, id)
+	m.pendingOutbox[id] = row
 	return true, nil
 }
 
 func (m *MemoryStore) OutboxCounts(_ context.Context) (pending int64, failed int64, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, row := range m.outbox {
-		switch row.event.Status {
-		case OutboxPending:
-			pending++
-		case OutboxFailed:
-			failed++
-		}
-	}
-	return pending, failed, nil
+	return int64(len(m.pendingOutbox)), int64(len(m.failedOutbox)), nil
 }
 
 func cloneHold(h Hold) Hold {

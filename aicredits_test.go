@@ -421,3 +421,186 @@ func TestLaravelPackageRegistrationAndHTTPRoute(t *testing.T) {
 		t.Fatalf("overdraw status = %d, want 402; body = %s", overRec.Code, overRec.Body.String())
 	}
 }
+
+func TestAbandonedExhaustedOutboxDeadLettersAndDeliverPanicRecovers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	store := aicredits.NewMemoryStore()
+	cfg := aicredits.DefaultConfig()
+	cfg.Store = store
+	cfg.MaxOutboxAttempts = 1
+	cfg.OutboxLease = 10 * time.Second
+	cfg.OutboxSinkTimeout = 2 * time.Second
+	cfg.Now = clock
+
+	svc, err := aicredits.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if _, _, err := svc.Grant(ctx, aicredits.GrantRequest{
+		OwnerID:        "u_outbox",
+		Amount:         100,
+		IdempotencyKey: "g_outbox",
+		Reason:         "seed",
+	}); err != nil {
+		t.Fatalf("Grant: %v", err)
+	}
+	h1, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_outbox",
+		Amount:         20,
+		IdempotencyKey: "h_abandoned",
+		MeterEventName: "ai_chat",
+	})
+	if err != nil {
+		t.Fatalf("Hold 1: %v", err)
+	}
+	if _, _, err := svc.SettleFull(ctx, h1.Hold.ID); err != nil {
+		t.Fatalf("SettleFull 1: %v", err)
+	}
+
+	// Simulate an abandoned claim (worker crashes before CompleteOutbox/FailOutbox).
+	claimed, err := store.ClaimOutbox(ctx, 10, cfg.MaxOutboxAttempts, cfg.OutboxLease, clock())
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("ClaimOutbox = (%d, %v), want 1", len(claimed), err)
+	}
+	// Before lease expires, still pending and not dead-lettered.
+	pending, failed, _ := store.OutboxCounts(ctx)
+	if pending != 1 || failed != 0 {
+		t.Fatalf("before lease expiry counts = (%d, %d), want (1, 0)", pending, failed)
+	}
+	// After lease expires, next ClaimOutbox transitions exhausted abandoned claim to failed.
+	advance(11 * time.Second)
+	rep, err := svc.FlushOutbox(ctx, 10, func(context.Context, aicredits.OutboxEvent) error {
+		t.Fatal("exhausted abandoned event should be dead-lettered, not re-delivered before redrive")
+		return nil
+	})
+	if err != nil || rep.Claimed != 0 {
+		t.Fatalf("FlushOutbox after expiry = (%+v, %v)", rep, err)
+	}
+	pending, failed, _ = store.OutboxCounts(ctx)
+	if pending != 0 || failed != 1 {
+		t.Fatalf("after lease expiry counts = (%d, %d), want (0, 1)", pending, failed)
+	}
+	// Dead-lettered event is now recoverable via RedriveFailedOutbox.
+	ok, err := svc.RedriveFailedOutbox(ctx, claimed[0].Event.ID)
+	if err != nil || !ok {
+		t.Fatalf("RedriveFailedOutbox = (%t, %v), want true", ok, err)
+	}
+	// Stale claim token from abandoned worker must be fenced.
+	if completed, err := store.CompleteOutbox(ctx, claimed[0].Event.ID, claimed[0].ClaimToken, clock()); err != nil || completed {
+		t.Fatalf("stale CompleteOutbox = (%t, %v), want false", completed, err)
+	}
+
+	// Enqueue a second event and verify a panicking deliver callback does not abort the batch.
+	h2, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_outbox",
+		Amount:         10,
+		IdempotencyKey: "h_panic_batch",
+		MeterEventName: "ai_chat",
+	})
+	if err != nil {
+		t.Fatalf("Hold 2: %v", err)
+	}
+	if _, _, err := svc.SettleFull(ctx, h2.Hold.ID); err != nil {
+		t.Fatalf("SettleFull 2: %v", err)
+	}
+
+	calls := 0
+	rep2, err := svc.FlushOutbox(ctx, 10, func(_ context.Context, ev aicredits.OutboxEvent) error {
+		calls++
+		if calls == 1 {
+			panic("sink boom")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("FlushOutbox with panic: %v", err)
+	}
+	if rep2.Claimed != 2 || rep2.DeadLettered != 1 || rep2.Sent != 1 {
+		t.Fatalf("FlushOutbox panic report = %+v, want Claimed:2 DeadLettered:1 Sent:1", rep2)
+	}
+}
+
+func TestSettleFullConflictOnPartialSettleAndLosslessMetadata(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	svc, err := aicredits.NewService(aicredits.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Lossless metadata: >2^53 integer and extreme json.Number survive intact.
+	const exactBig int64 = 9007199254740993
+	grantEntry, _, err := svc.Grant(ctx, aicredits.GrantRequest{
+		OwnerID:        "u_meta",
+		Amount:         100,
+		IdempotencyKey: "g_meta",
+		Reason:         "seed",
+		Metadata: map[string]any{
+			"external_id": exactBig,
+			"huge_num":    json.Number("1e400"),
+			"ref":         "inv-123",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Grant: %v", err)
+	}
+	rawMeta, err := json.Marshal(grantEntry.Metadata)
+	if err != nil {
+		t.Fatalf("marshal grant metadata: %v", err)
+	}
+	if string(rawMeta) != `{"external_id":9007199254740993,"huge_num":1e400,"ref":"inv-123"}` {
+		t.Fatalf("metadata corrupted/lost: %s", string(rawMeta))
+	}
+
+	// Partial settle followed by SettleFull replay must return ErrIdempotencyConflict.
+	hRes, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_meta",
+		Amount:         50,
+		IdempotencyKey: "h_partial",
+		MeterEventName: "ai_chat",
+	})
+	if err != nil {
+		t.Fatalf("Hold: %v", err)
+	}
+	if _, _, err := svc.Settle(ctx, hRes.Hold.ID, 30); err != nil {
+		t.Fatalf("Settle partial: %v", err)
+	}
+	if _, _, err := svc.SettleFull(ctx, hRes.Hold.ID); !errors.Is(err, aicredits.ErrIdempotencyConflict) {
+		t.Fatalf("SettleFull after partial Settle err = %v, want ErrIdempotencyConflict", err)
+	}
+
+	// Full settle followed by SettleFull replay remains idempotent.
+	hFull, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_meta",
+		Amount:         20,
+		IdempotencyKey: "h_full",
+		MeterEventName: "ai_chat",
+	})
+	if err != nil {
+		t.Fatalf("Hold full: %v", err)
+	}
+	first, firstEntry, err := svc.SettleFull(ctx, hFull.Hold.ID)
+	if err != nil {
+		t.Fatalf("SettleFull 1: %v", err)
+	}
+	second, secondEntry, err := svc.SettleFull(ctx, hFull.Hold.ID)
+	if err != nil || second.ID != first.ID || secondEntry.ID != firstEntry.ID {
+		t.Fatalf("SettleFull idempotent replay = (%+v, %+v, %v)", second, secondEntry, err)
+	}
+}

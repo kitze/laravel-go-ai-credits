@@ -4,6 +4,7 @@
 package aicredits
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -715,7 +716,7 @@ func (s *Service) FlushOutbox(
 	report := FlushOutboxReport{Claimed: len(claimed)}
 	for _, item := range claimed {
 		sinkCtx, cancel := context.WithTimeout(ctx, cfg.OutboxSinkTimeout)
-		deliverErr := deliver(sinkCtx, item.Event)
+		deliverErr := deliverSafely(sinkCtx, deliver, item.Event)
 		cancel()
 
 		if deliverErr == nil {
@@ -821,11 +822,22 @@ func cloneMetadata(meta map[string]any) map[string]any {
 	if err != nil {
 		return nil
 	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
 	var out map[string]any
-	if err := json.Unmarshal(b, &out); err != nil {
+	if err := dec.Decode(&out); err != nil {
 		return nil
 	}
 	return out
+}
+
+func deliverSafely(ctx context.Context, deliver func(context.Context, OutboxEvent) error, ev OutboxEvent) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("deliver panicked: %v", r)
+		}
+	}()
+	return deliver(ctx, ev)
 }
 
 func sanitizeError(msg string) string {
