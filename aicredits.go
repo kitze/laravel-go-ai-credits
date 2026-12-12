@@ -708,6 +708,10 @@ func (s *Service) FlushOutbox(
 		return FlushOutboxReport{}, err
 	}
 
+	return flushOutbox(ctx, cfg, store, nowFn, batchSize, deliver)
+}
+
+func flushOutbox(ctx context.Context, cfg Config, store Store, nowFn func() time.Time, batchSize int, deliver func(context.Context, OutboxEvent) error) (FlushOutboxReport, error) {
 	claimed, err := store.ClaimOutbox(ctx, batchSize, cfg.MaxOutboxAttempts, cfg.OutboxLease, nowFn())
 	if err != nil {
 		return FlushOutboxReport{}, err
@@ -716,10 +720,10 @@ func (s *Service) FlushOutbox(
 	report := FlushOutboxReport{Claimed: len(claimed)}
 	for _, item := range claimed {
 		sinkCtx, cancel := context.WithTimeout(ctx, cfg.OutboxSinkTimeout)
-		deliverErr := deliverSafely(sinkCtx, deliver, item.Event)
+		message, failed := deliverSafely(sinkCtx, deliver, item.Event)
 		cancel()
 
-		if deliverErr == nil {
+		if !failed {
 			ok, err := store.CompleteOutbox(ctx, item.Event.ID, item.ClaimToken, nowFn())
 			if err != nil {
 				return report, err
@@ -736,7 +740,7 @@ func (s *Service) FlushOutbox(
 			ctx,
 			item.Event.ID,
 			item.ClaimToken,
-			sanitizeError(deliverErr.Error()),
+			message,
 			cfg.MaxOutboxAttempts,
 			cfg.OutboxBackoffBase,
 			nowFn(),
@@ -799,14 +803,29 @@ func validateStrictID(label, value string, maxLen int) error {
 	return nil
 }
 
+// marshalMetadata converts failures in caller-provided JSON marshalers into input errors.
+func marshalMetadata(meta map[string]any) (data []byte, err error) {
+	defer func() {
+		if recover() != nil {
+			data = nil
+			err = invalidInput("invalid metadata JSON: marshaler panicked")
+		}
+	}()
+	data, err = json.Marshal(meta)
+	if err != nil {
+		return nil, invalidInput("invalid metadata JSON: %v", err)
+	}
+	return data, nil
+}
+
 // canonicalMetadataJSON serializes a metadata map deterministically (encoding/json sorts map keys).
 func canonicalMetadataJSON(meta map[string]any) (string, error) {
 	if len(meta) == 0 {
 		return "{}", nil
 	}
-	b, err := json.Marshal(meta)
+	b, err := marshalMetadata(meta)
 	if err != nil {
-		return "", invalidInput("invalid metadata JSON: %v", err)
+		return "", err
 	}
 	if len(b) > maxMetadataSize {
 		return "", invalidInput("metadata exceeds %d bytes", maxMetadataSize)
@@ -814,30 +833,43 @@ func canonicalMetadataJSON(meta map[string]any) (string, error) {
 	return string(b), nil
 }
 
-func cloneMetadata(meta map[string]any) map[string]any {
+func cloneMetadataChecked(meta map[string]any) (map[string]any, error) {
 	if len(meta) == 0 {
-		return nil
+		return nil, nil
 	}
-	b, err := json.Marshal(meta)
+	b, err := marshalMetadata(meta)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	var out map[string]any
 	if err := dec.Decode(&out); err != nil {
-		return nil
+		return nil, invalidInput("invalid metadata JSON: %v", err)
 	}
+	return out, nil
+}
+
+// cloneMetadata copies already-normalized metadata from stored records.
+func cloneMetadata(meta map[string]any) map[string]any {
+	out, _ := cloneMetadataChecked(meta)
 	return out
 }
 
-func deliverSafely(ctx context.Context, deliver func(context.Context, OutboxEvent) error, ev OutboxEvent) (err error) {
+func deliverSafely(ctx context.Context, deliver func(context.Context, OutboxEvent) error, ev OutboxEvent) (message string, failed bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("deliver panicked: %v", r)
+			message, failed = "deliver panicked", true
+			if detail, ok := r.(string); ok {
+				message = sanitizeError("deliver panicked: " + detail)
+			}
 		}
 	}()
-	return deliver(ctx, ev)
+	// Error() is caller-provided code too, including on typed-nil errors.
+	if err := deliver(ctx, ev); err != nil {
+		return sanitizeError(err.Error()), true
+	}
+	return "", false
 }
 
 func sanitizeError(msg string) string {

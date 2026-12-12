@@ -140,6 +140,10 @@ func (m *MemoryStore) ApplyGrant(_ context.Context, req GrantRequest, canonicalM
 	if acct.Balance > MaxAccountBalance-req.Amount {
 		return LedgerEntry{}, Account{}, ErrBalanceCapacityExceeded
 	}
+	metadata, err := cloneMetadataChecked(req.Metadata)
+	if err != nil {
+		return LedgerEntry{}, Account{}, err
+	}
 	acct.Balance += req.Amount
 	acct.Available = acct.Balance - acct.Reserved
 
@@ -151,7 +155,7 @@ func (m *MemoryStore) ApplyGrant(_ context.Context, req GrantRequest, canonicalM
 		Amount:          req.Amount,
 		RequestedAmount: req.Amount,
 		Reason:          req.Reason,
-		Metadata:        cloneMetadata(req.Metadata),
+		Metadata:        metadata,
 		BalanceAfter:    acct.Balance,
 		CreatedAt:       now,
 	}
@@ -194,6 +198,10 @@ func (m *MemoryStore) ApplyClawback(_ context.Context, req ClawbackRequest, cano
 		deduct = req.Amount
 	}
 
+	metadata, err := cloneMetadataChecked(req.Metadata)
+	if err != nil {
+		return LedgerEntry{}, Account{}, err
+	}
 	acct.Balance -= deduct
 	acct.Available = acct.Balance - acct.Reserved
 
@@ -205,7 +213,7 @@ func (m *MemoryStore) ApplyClawback(_ context.Context, req ClawbackRequest, cano
 		Amount:          -deduct,
 		RequestedAmount: req.Amount,
 		Reason:          req.Reason,
-		Metadata:        cloneMetadata(req.Metadata),
+		Metadata:        metadata,
 		BalanceAfter:    acct.Balance,
 		CreatedAt:       now,
 	}
@@ -235,6 +243,10 @@ func (m *MemoryStore) ApplyDebit(_ context.Context, req DebitRequest, canonicalM
 	if acct.Balance-acct.Reserved < req.Amount {
 		return LedgerEntry{}, Account{}, ErrInsufficientCredits
 	}
+	metadata, err := cloneMetadataChecked(req.Metadata)
+	if err != nil {
+		return LedgerEntry{}, Account{}, err
+	}
 	acct.Balance -= req.Amount
 	acct.Available = acct.Balance - acct.Reserved
 
@@ -246,7 +258,7 @@ func (m *MemoryStore) ApplyDebit(_ context.Context, req DebitRequest, canonicalM
 		Amount:          -req.Amount,
 		RequestedAmount: req.Amount,
 		Reason:          req.Reason,
-		Metadata:        cloneMetadata(req.Metadata),
+		Metadata:        metadata,
 		BalanceAfter:    acct.Balance,
 		CreatedAt:       now,
 	}
@@ -282,6 +294,10 @@ func (m *MemoryStore) CreateHold(_ context.Context, req HoldRequest, canonicalMe
 	if acct.Balance-acct.Reserved < req.Amount {
 		return HoldResult{}, ErrInsufficientCredits
 	}
+	metadata, err := cloneMetadataChecked(req.Metadata)
+	if err != nil {
+		return HoldResult{}, err
+	}
 	acct.Reserved += req.Amount
 	acct.Available = acct.Balance - acct.Reserved
 
@@ -294,7 +310,7 @@ func (m *MemoryStore) CreateHold(_ context.Context, req HoldRequest, canonicalMe
 		ReservedAmount: req.Amount,
 		Status:         HoldReserved,
 		MeterEventName: req.MeterEventName,
-		Metadata:       cloneMetadata(req.Metadata),
+		Metadata:       metadata,
 		ExpiresAt:      now.Add(ttl),
 		CreatedAt:      now,
 		UpdatedAt:      now,
