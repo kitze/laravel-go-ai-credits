@@ -310,6 +310,8 @@ func TestConcurrentDoubleSpendProofUnderRace(t *testing.T) {
 
 	var succeeded atomic.Int32
 	var insufficient atomic.Int32
+	var holdsMu sync.Mutex
+	var holds []aicredits.Hold
 	var wg sync.WaitGroup
 	for i := range 50 {
 		wg.Add(1)
@@ -323,12 +325,9 @@ func TestConcurrentDoubleSpendProofUnderRace(t *testing.T) {
 			})
 			if err == nil {
 				succeeded.Add(1)
-				// Settle half for 7 (partial), release half.
-				if n%2 == 0 {
-					_, _, _ = svc.Settle(ctx, res.Hold.ID, 7)
-				} else {
-					_, _ = svc.Release(ctx, res.Hold.ID)
-				}
+				holdsMu.Lock()
+				holds = append(holds, res.Hold)
+				holdsMu.Unlock()
 				return
 			}
 			if errors.Is(err, aicredits.ErrInsufficientCredits) {
@@ -340,15 +339,36 @@ func TestConcurrentDoubleSpendProofUnderRace(t *testing.T) {
 	}
 	wg.Wait()
 
+	if succeeded.Load() != 10 || insufficient.Load() != 40 {
+		t.Fatalf("expected exactly 10 holds and 40 ErrInsufficientCredits, got ok=%d insuff=%d", succeeded.Load(), insufficient.Load())
+	}
+	midAcct, err := svc.Account(ctx, "hot_user")
+	if err != nil {
+		t.Fatalf("mid Account: %v", err)
+	}
+	if midAcct.Balance != 100 || midAcct.Reserved != 100 || midAcct.Available != 0 {
+		t.Fatalf("mid account invariant broken: %+v", midAcct)
+	}
+
+	// Phase 2: settle 5 holds for 7 credits each (35 charged), release 5 holds (0 charged).
+	for idx, h := range holds {
+		if idx%2 == 0 {
+			if _, _, err := svc.Settle(ctx, h.ID, 7); err != nil {
+				t.Fatalf("Settle(%s): %v", h.ID, err)
+			}
+		} else {
+			if _, err := svc.Release(ctx, h.ID); err != nil {
+				t.Fatalf("Release(%s): %v", h.ID, err)
+			}
+		}
+	}
+
 	acct, err := svc.Account(ctx, "hot_user")
 	if err != nil {
 		t.Fatalf("Account: %v", err)
 	}
-	if acct.Balance < 0 || acct.Reserved != 0 || acct.Available != acct.Balance {
-		t.Fatalf("account invariant broken: %+v", acct)
-	}
-	if succeeded.Load()+insufficient.Load() != 50 {
-		t.Fatalf("expected all 50 attempts accounted for: ok=%d insuff=%d", succeeded.Load(), insufficient.Load())
+	if acct.Balance != 65 || acct.Reserved != 0 || acct.Available != 65 {
+		t.Fatalf("final account = %+v, want Balance=65 Reserved=0 Available=65", acct)
 	}
 }
 
@@ -361,10 +381,13 @@ func TestLaravelPackageRegistrationAndHTTPRoute(t *testing.T) {
 		"AI_CREDITS_MAX_SINGLE_GRANT":     "50000",
 		"AI_CREDITS_RESERVATION_TTL_SECS": "600",
 	})
+	fixedNow := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 	app, err := laravel.New(laravel.Options{
-		Config:   config.FromEnv(env),
-		Env:      env,
-		Packages: []laravel.Package{aicredits.New()},
+		Config: config.FromEnv(env),
+		Env:    env,
+		Packages: []laravel.Package{aicredits.New(func(c *aicredits.Config) {
+			c.Now = func() time.Time { return fixedNow }
+		})},
 		Routes: laravel.Routes{
 			API: func(route *routing.Router, _ *config.Config) {
 				route.Post("/credits/grant", func(r *web.Request) *web.Response {
@@ -379,6 +402,31 @@ func TestLaravelPackageRegistrationAndHTTPRoute(t *testing.T) {
 						return web.Fail(err)
 					}
 					return web.JSON(map[string]any{"entry": entry, "account": acct})
+				})
+				route.Post("/credits/grant-too-big", func(r *web.Request) *web.Response {
+					svc := aicredits.From(r)
+					_, _, err := svc.Grant(r, aicredits.GrantRequest{
+						OwnerID:        "u_http",
+						Amount:         50001,
+						IdempotencyKey: "http_grant_big",
+						Reason:         "too_large",
+					})
+					if err != nil {
+						return web.Fail(err)
+					}
+					return web.NoContent()
+				})
+				route.Post("/credits/hold", func(r *web.Request) *web.Response {
+					svc := aicredits.From(r)
+					res, err := svc.Hold(r, aicredits.HoldRequest{
+						OwnerID:        "u_http",
+						Amount:         10,
+						IdempotencyKey: "http_hold_1",
+					})
+					if err != nil {
+						return web.Fail(err)
+					}
+					return web.JSON(res.Hold)
 				})
 				route.Post("/credits/overdraw", func(r *web.Request) *web.Response {
 					svc := aicredits.From(r)
@@ -412,6 +460,29 @@ func TestLaravelPackageRegistrationAndHTTPRoute(t *testing.T) {
 		t.Fatalf("unexpected grant payload: %s (%v)", rec.Body.String(), err)
 	}
 
+	// Configured AI_CREDITS_MAX_SINGLE_GRANT=50000 rejects 50001 with HTTP 422.
+	bigRec := httptest.NewRecorder()
+	bigReq := httptest.NewRequest(http.MethodPost, "/api/credits/grant-too-big", nil)
+	bigReq.Header.Set("Accept", "application/json")
+	app.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("grant-too-big status = %d, want 422; body = %s", bigRec.Code, bigRec.Body.String())
+	}
+
+	// Configured AI_CREDITS_RESERVATION_TTL_SECS=600 is applied to default holds.
+	holdRec := httptest.NewRecorder()
+	app.ServeHTTP(holdRec, httptest.NewRequest(http.MethodPost, "/api/credits/hold", nil))
+	if holdRec.Code != http.StatusOK {
+		t.Fatalf("hold status = %d, body = %s", holdRec.Code, holdRec.Body.String())
+	}
+	var gotHold aicredits.Hold
+	if err := json.Unmarshal(holdRec.Body.Bytes(), &gotHold); err != nil {
+		t.Fatalf("unmarshal hold: %v", err)
+	}
+	if gotHold.ExpiresAt.Sub(gotHold.CreatedAt) != 600*time.Second {
+		t.Fatalf("hold TTL = %s, want 600s", gotHold.ExpiresAt.Sub(gotHold.CreatedAt))
+	}
+
 	// Insufficient credits error renders as HTTP 402 via StatusCode().
 	overRec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/credits/overdraw", nil)
@@ -419,6 +490,20 @@ func TestLaravelPackageRegistrationAndHTTPRoute(t *testing.T) {
 	app.ServeHTTP(overRec, req)
 	if overRec.Code != http.StatusPaymentRequired {
 		t.Fatalf("overdraw status = %d, want 402; body = %s", overRec.Code, overRec.Body.String())
+	}
+
+	// Out-of-range environment configuration fails startup.
+	badEnv := config.NewEnv(map[string]string{
+		"APP_ENV":                         "testing",
+		"APP_KEY":                         "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"AI_CREDITS_RESERVATION_TTL_SECS": "1",
+	})
+	if _, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(badEnv),
+		Env:      badEnv,
+		Packages: []laravel.Package{aicredits.New()},
+	}); !errors.Is(err, aicredits.ErrInvalidConfig) {
+		t.Fatalf("invalid env err = %v, want ErrInvalidConfig", err)
 	}
 }
 
@@ -488,8 +573,8 @@ func TestAbandonedExhaustedOutboxDeadLettersAndDeliverPanicRecovers(t *testing.T
 		t.Fatal("exhausted abandoned event should be dead-lettered, not re-delivered before redrive")
 		return nil
 	})
-	if err != nil || rep.Claimed != 0 {
-		t.Fatalf("FlushOutbox after expiry = (%+v, %v)", rep, err)
+	if err != nil || rep.Claimed != 0 || rep.DeadLettered != 1 {
+		t.Fatalf("FlushOutbox after expiry = (%+v, %v), want Claimed:0 DeadLettered:1", rep, err)
 	}
 	pending, failed, _ = store.OutboxCounts(ctx)
 	if pending != 0 || failed != 1 {
@@ -602,5 +687,283 @@ func TestSettleFullConflictOnPartialSettleAndLosslessMetadata(t *testing.T) {
 	second, secondEntry, err := svc.SettleFull(ctx, hFull.Hold.ID)
 	if err != nil || second.ID != first.ID || secondEntry.ID != firstEntry.ID {
 		t.Fatalf("SettleFull idempotent replay = (%+v, %+v, %v)", second, secondEntry, err)
+	}
+}
+
+type statefulMarshaler struct {
+	calls atomic.Int32
+}
+
+func (s *statefulMarshaler) MarshalJSON() ([]byte, error) {
+	n := s.calls.Add(1)
+	return []byte(fmt.Sprintf("%d", n)), nil
+}
+
+type failFirstCompleteStore struct {
+	*aicredits.MemoryStore
+	failedOnce atomic.Bool
+}
+
+func (f *failFirstCompleteStore) CompleteOutbox(ctx context.Context, id int64, claimToken string, now time.Time) (bool, error) {
+	if f.failedOnce.CompareAndSwap(false, true) {
+		return false, errors.New("transient db write error")
+	}
+	return f.MemoryStore.CompleteOutbox(ctx, id, claimToken, now)
+}
+
+func TestOutboxJustInTimeClaimNilDeliverCancelAndBackoff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	mem := aicredits.NewMemoryStore()
+	wrap := &failFirstCompleteStore{MemoryStore: mem}
+	cfg := aicredits.DefaultConfig()
+	cfg.Store = wrap
+	cfg.MaxOutboxAttempts = 1
+	cfg.OutboxLease = 60 * time.Second
+	cfg.OutboxSinkTimeout = 30 * time.Second
+	cfg.Now = clock
+
+	svc, err := aicredits.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if _, _, err := svc.Grant(ctx, aicredits.GrantRequest{
+		OwnerID: "u_jit", Amount: 100, IdempotencyKey: "g_jit", Reason: "seed",
+	}); err != nil {
+		t.Fatalf("Grant: %v", err)
+	}
+	for i := range 3 {
+		h, err := svc.Hold(ctx, aicredits.HoldRequest{
+			OwnerID: "u_jit", Amount: 10, IdempotencyKey: fmt.Sprintf("h_jit_%d", i),
+		})
+		if err != nil {
+			t.Fatalf("Hold %d: %v", i, err)
+		}
+		if _, _, err := svc.SettleFull(ctx, h.Hold.ID); err != nil {
+			t.Fatalf("SettleFull %d: %v", i, err)
+		}
+	}
+
+	// 1. Nil deliver callback returns ErrInvalidInput without claiming or dead-lettering events.
+	if _, err := svc.FlushOutbox(ctx, 10, nil); !errors.Is(err, aicredits.ErrInvalidInput) {
+		t.Fatalf("nil deliver err = %v, want ErrInvalidInput", err)
+	}
+	pending, failed, _ := mem.OutboxCounts(ctx)
+	if pending != 3 || failed != 0 {
+		t.Fatalf("after nil deliver counts = (%d, %d), want (3, 0)", pending, failed)
+	}
+
+	// 2. Pre-canceled context does not claim or consume retries.
+	preCanceled, cancelPre := context.WithCancel(ctx)
+	cancelPre()
+	if _, err := svc.FlushOutbox(preCanceled, 10, func(context.Context, aicredits.OutboxEvent) error {
+		t.Fatal("deliver must not run for pre-canceled context")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled err = %v, want context.Canceled", err)
+	}
+	pending, failed, _ = mem.OutboxCounts(ctx)
+	if pending != 3 || failed != 0 {
+		t.Fatalf("after pre-cancel counts = (%d, %d), want (3, 0)", pending, failed)
+	}
+
+	// 3. CompleteOutbox failure on event 1 does NOT claim or burn attempts on events 2 and 3.
+	if _, err := svc.FlushOutbox(ctx, 10, func(context.Context, aicredits.OutboxEvent) error {
+		return nil
+	}); err == nil {
+		t.Fatal("expected error from failing CompleteOutbox")
+	}
+
+	// 4. Slow sequential deliveries (25s each on 60s lease) never expire later events' leases,
+	// and mid-batch context cancellation leaves event 3 unclaimed.
+	midCtx, cancelMid := context.WithCancel(ctx)
+	delivered := 0
+	rep, err := svc.FlushOutbox(midCtx, 10, func(context.Context, aicredits.OutboxEvent) error {
+		delivered++
+		advance(25 * time.Second)
+		cancelMid()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || rep.Sent != 1 || delivered != 1 {
+		t.Fatalf("mid-cancel flush = (%+v, %v, delivered=%d)", rep, err, delivered)
+	}
+	// Event 3 is still pending and deliverable with 0 prior attempts!
+	rep3, err := svc.FlushOutbox(ctx, 10, func(context.Context, aicredits.OutboxEvent) error {
+		advance(25 * time.Second)
+		return nil
+	})
+	if err != nil || rep3.Sent != 1 || rep3.LostLease != 0 {
+		t.Fatalf("final flush = (%+v, %v), want Sent:1 LostLease:0", rep3, err)
+	}
+
+	// 5. Exponential backoff with small base (10ms) keeps growing past attempt 13 and saturates at 1h.
+	bStore := aicredits.NewMemoryStore()
+	bCfg := aicredits.DefaultConfig()
+	bCfg.Store = bStore
+	bCfg.MaxOutboxAttempts = 30
+	bCfg.OutboxBackoffBase = 10 * time.Millisecond
+	bCfg.OutboxLease = 5 * time.Second
+	bCfg.OutboxSinkTimeout = time.Second
+	bNow := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+	bCfg.Now = func() time.Time { return bNow }
+
+	bSvc, err := aicredits.NewService(bCfg)
+	if err != nil {
+		t.Fatalf("bSvc: %v", err)
+	}
+	_, _, _ = bSvc.Grant(ctx, aicredits.GrantRequest{OwnerID: "u_bo", Amount: 10, IdempotencyKey: "g_bo", Reason: "seed"})
+	bh, _ := bSvc.Hold(ctx, aicredits.HoldRequest{OwnerID: "u_bo", Amount: 5, IdempotencyKey: "h_bo"})
+	_, _, _ = bSvc.SettleFull(ctx, bh.Hold.ID)
+
+	var lastDelay time.Duration
+	for attempt := 1; attempt <= 20; attempt++ {
+		claimed, err := bStore.ClaimOutbox(ctx, 1, bCfg.MaxOutboxAttempts, bCfg.OutboxLease, bNow)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("attempt %d claim = (%d, %v)", attempt, len(claimed), err)
+		}
+		dead, ok, err := bStore.FailOutbox(ctx, claimed[0].Event.ID, claimed[0].ClaimToken, "err", bCfg.MaxOutboxAttempts, bCfg.OutboxBackoffBase, bNow)
+		if err != nil || !ok || dead {
+			t.Fatalf("attempt %d fail = (%t, %t, %v)", attempt, dead, ok, err)
+		}
+		// Advance past expected delay: 10ms * 2^(attempt-1), capped at 1h.
+		expected := bCfg.OutboxBackoffBase
+		for i := 1; i < attempt; i++ {
+			if expected >= time.Hour/2 {
+				expected = time.Hour
+				break
+			}
+			expected *= 2
+		}
+		// Must not be claimable 1ms before expected delay.
+		tooEarly, _ := bStore.ClaimOutbox(ctx, 1, bCfg.MaxOutboxAttempts, bCfg.OutboxLease, bNow.Add(expected-time.Millisecond))
+		if len(tooEarly) != 0 {
+			t.Fatalf("attempt %d claimed early before %s", attempt, expected)
+		}
+		bNow = bNow.Add(expected)
+		lastDelay = expected
+	}
+	if lastDelay != time.Hour {
+		t.Fatalf("expected backoff to saturate at 1h, got %s", lastDelay)
+	}
+}
+
+func TestHoldExpirationEnforcedLazilyTTLReplayAndSinglePassMetadata(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	cfg := aicredits.DefaultConfig()
+	cfg.Now = clock
+	svc, err := aicredits.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Single-pass metadata marshaling.
+	sm := &statefulMarshaler{}
+	entry, _, err := svc.Grant(ctx, aicredits.GrantRequest{
+		OwnerID:        "u_exp",
+		Amount:         100,
+		IdempotencyKey: "g_exp",
+		Reason:         "seed",
+		Metadata:       map[string]any{"seq": sm},
+	})
+	if err != nil {
+		t.Fatalf("Grant: %v", err)
+	}
+	if sm.calls.Load() != 1 {
+		t.Fatalf("expected metadata marshaler invoked once, got %d", sm.calls.Load())
+	}
+	if fmt.Sprint(entry.Metadata["seq"]) != "1" {
+		t.Fatalf("persisted metadata seq = %v, want 1", entry.Metadata["seq"])
+	}
+
+	// Hold TTL conflict check and replay after ExtendHold.
+	h1, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_exp",
+		Amount:         30,
+		IdempotencyKey: "h_ttl",
+		TTL:            60 * time.Second,
+	})
+	if err != nil || !h1.Created {
+		t.Fatalf("Hold 1: (%+v, %v)", h1, err)
+	}
+	if _, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_exp",
+		Amount:         30,
+		IdempotencyKey: "h_ttl",
+		TTL:            120 * time.Second,
+	}); !errors.Is(err, aicredits.ErrIdempotencyConflict) {
+		t.Fatalf("conflicting TTL err = %v, want ErrIdempotencyConflict", err)
+	}
+	if _, err := svc.ExtendHold(ctx, "u_exp", h1.Hold.ID, 120*time.Second); err != nil {
+		t.Fatalf("ExtendHold: %v", err)
+	}
+	// Replay with original TTL succeeds even after ExtendHold updated ExpiresAt.
+	replay, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_exp",
+		Amount:         30,
+		IdempotencyKey: "h_ttl",
+		TTL:            60 * time.Second,
+	})
+	if err != nil || replay.Created || replay.Hold.ID != h1.Hold.ID {
+		t.Fatalf("Hold replay after extend: (%+v, %v)", replay, err)
+	}
+
+	// Advance clock to exact expiration boundary without running ReleaseExpiredHolds.
+	now = replay.Hold.ExpiresAt
+	if _, _, err := svc.SettleFull(ctx, h1.Hold.ID); !errors.Is(err, aicredits.ErrInvalidHoldState) {
+		t.Fatalf("Settle at expiry boundary err = %v, want ErrInvalidHoldState", err)
+	}
+	acct, _ := svc.Account(ctx, "u_exp")
+	if acct.Reserved != 0 || acct.Available != 100 {
+		t.Fatalf("credits not released on lazy expiry: %+v", acct)
+	}
+	// Subsequent sweeper finds 0 expired holds and does not double-release.
+	if freed, err := svc.ReleaseExpiredHolds(ctx, 10); err != nil || freed != 0 {
+		t.Fatalf("ReleaseExpiredHolds after lazy expiry = (%d, %v), want (0, nil)", freed, err)
+	}
+
+	// Verify ExtendHold and Hold replay also enforce expiration lazily.
+	h2, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_exp",
+		Amount:         20,
+		IdempotencyKey: "h_exp_extend",
+		TTL:            30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Hold 2: %v", err)
+	}
+	now = now.Add(31 * time.Second)
+	if _, err := svc.ExtendHold(ctx, "u_exp", h2.Hold.ID, 30*time.Second); !errors.Is(err, aicredits.ErrInvalidHoldState) {
+		t.Fatalf("ExtendHold after expiry err = %v, want ErrInvalidHoldState", err)
+	}
+	if _, err := svc.Hold(ctx, aicredits.HoldRequest{
+		OwnerID:        "u_exp",
+		Amount:         20,
+		IdempotencyKey: "h_exp_extend",
+		TTL:            30 * time.Second,
+	}); !errors.Is(err, aicredits.ErrInvalidHoldState) {
+		t.Fatalf("Hold replay after expiry err = %v, want ErrInvalidHoldState", err)
+	}
+	acct, _ = svc.Account(ctx, "u_exp")
+	if acct.Reserved != 0 || acct.Available != 100 {
+		t.Fatalf("account after h2 expiry = %+v, want Reserved=0 Available=100", acct)
 	}
 }

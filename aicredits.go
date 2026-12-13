@@ -697,6 +697,9 @@ func (s *Service) FlushOutbox(
 	batchSize int,
 	deliver func(context.Context, OutboxEvent) error,
 ) (FlushOutboxReport, error) {
+	if deliver == nil {
+		return FlushOutboxReport{}, invalidInput("deliver callback must not be nil")
+	}
 	if batchSize <= 0 {
 		return FlushOutboxReport{}, nil
 	}
@@ -712,48 +715,76 @@ func (s *Service) FlushOutbox(
 }
 
 func flushOutbox(ctx context.Context, cfg Config, store Store, nowFn func() time.Time, batchSize int, deliver func(context.Context, OutboxEvent) error) (FlushOutboxReport, error) {
-	claimed, err := store.ClaimOutbox(ctx, batchSize, cfg.MaxOutboxAttempts, cfg.OutboxLease, nowFn())
-	if err != nil {
-		return FlushOutboxReport{}, err
-	}
+	var report FlushOutboxReport
+	memStore, isMem := store.(*MemoryStore)
 
-	report := FlushOutboxReport{Claimed: len(claimed)}
-	for _, item := range claimed {
-		sinkCtx, cancel := context.WithTimeout(ctx, cfg.OutboxSinkTimeout)
-		message, failed := deliverSafely(sinkCtx, deliver, item.Event)
-		cancel()
-
-		if !failed {
-			ok, err := store.CompleteOutbox(ctx, item.Event.ID, item.ClaimToken, nowFn())
-			if err != nil {
-				return report, err
-			}
-			if ok {
-				report.Sent++
-			} else {
-				report.LostLease++
-			}
-			continue
+	remaining := batchSize
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return report, err
 		}
 
-		dead, ok, err := store.FailOutbox(
-			ctx,
-			item.Event.ID,
-			item.ClaimToken,
-			message,
-			cfg.MaxOutboxAttempts,
-			cfg.OutboxBackoffBase,
-			nowFn(),
+		var (
+			claimed      []ClaimedOutboxEvent
+			deadLettered int
+			err          error
 		)
+		if isMem {
+			claimed, deadLettered, err = memStore.claimOutboxDetailed(ctx, 1, cfg.MaxOutboxAttempts, cfg.OutboxLease, nowFn())
+		} else {
+			claimed, err = store.ClaimOutbox(ctx, 1, cfg.MaxOutboxAttempts, cfg.OutboxLease, nowFn())
+		}
+		report.DeadLettered += deadLettered
 		if err != nil {
 			return report, err
 		}
-		if !ok {
-			report.LostLease++
-		} else if dead {
-			report.DeadLettered++
-		} else {
-			report.Failed++
+		if len(claimed) == 0 {
+			break
+		}
+
+		for _, item := range claimed {
+			if err := ctx.Err(); err != nil {
+				return report, err
+			}
+			report.Claimed++
+			remaining--
+
+			sinkCtx, cancel := context.WithTimeout(ctx, cfg.OutboxSinkTimeout)
+			message, failed := deliverSafely(sinkCtx, deliver, item.Event)
+			cancel()
+
+			if !failed {
+				ok, err := store.CompleteOutbox(ctx, item.Event.ID, item.ClaimToken, nowFn())
+				if err != nil {
+					return report, err
+				}
+				if ok {
+					report.Sent++
+				} else {
+					report.LostLease++
+				}
+				continue
+			}
+
+			dead, ok, err := store.FailOutbox(
+				ctx,
+				item.Event.ID,
+				item.ClaimToken,
+				message,
+				cfg.MaxOutboxAttempts,
+				cfg.OutboxBackoffBase,
+				nowFn(),
+			)
+			if err != nil {
+				return report, err
+			}
+			if !ok {
+				report.LostLease++
+			} else if dead {
+				report.DeadLettered++
+			} else {
+				report.Failed++
+			}
 		}
 	}
 	return report, nil
@@ -831,6 +862,25 @@ func canonicalMetadataJSON(meta map[string]any) (string, error) {
 		return "", invalidInput("metadata exceeds %d bytes", maxMetadataSize)
 	}
 	return string(b), nil
+}
+
+func decodeCanonicalMetadata(canonicalMeta string, fallback map[string]any) (map[string]any, error) {
+	if canonicalMeta != "" {
+		if canonicalMeta == "{}" {
+			return nil, nil
+		}
+		dec := json.NewDecoder(strings.NewReader(canonicalMeta))
+		dec.UseNumber()
+		var out map[string]any
+		if err := dec.Decode(&out); err != nil {
+			return nil, invalidInput("invalid metadata JSON: %v", err)
+		}
+		if len(out) == 0 {
+			return nil, nil
+		}
+		return out, nil
+	}
+	return cloneMetadataChecked(fallback)
 }
 
 func cloneMetadataChecked(meta map[string]any) (map[string]any, error) {

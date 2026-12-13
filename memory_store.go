@@ -25,6 +25,7 @@ type holdKey struct {
 type storedHold struct {
 	hold          Hold
 	canonicalMeta string
+	originalTTL   time.Duration
 	settleEntryID string
 }
 
@@ -140,7 +141,7 @@ func (m *MemoryStore) ApplyGrant(_ context.Context, req GrantRequest, canonicalM
 	if acct.Balance > MaxAccountBalance-req.Amount {
 		return LedgerEntry{}, Account{}, ErrBalanceCapacityExceeded
 	}
-	metadata, err := cloneMetadataChecked(req.Metadata)
+	metadata, err := decodeCanonicalMetadata(canonicalMeta, req.Metadata)
 	if err != nil {
 		return LedgerEntry{}, Account{}, err
 	}
@@ -198,7 +199,7 @@ func (m *MemoryStore) ApplyClawback(_ context.Context, req ClawbackRequest, cano
 		deduct = req.Amount
 	}
 
-	metadata, err := cloneMetadataChecked(req.Metadata)
+	metadata, err := decodeCanonicalMetadata(canonicalMeta, req.Metadata)
 	if err != nil {
 		return LedgerEntry{}, Account{}, err
 	}
@@ -243,7 +244,7 @@ func (m *MemoryStore) ApplyDebit(_ context.Context, req DebitRequest, canonicalM
 	if acct.Balance-acct.Reserved < req.Amount {
 		return LedgerEntry{}, Account{}, ErrInsufficientCredits
 	}
-	metadata, err := cloneMetadataChecked(req.Metadata)
+	metadata, err := decodeCanonicalMetadata(canonicalMeta, req.Metadata)
 	if err != nil {
 		return LedgerEntry{}, Account{}, err
 	}
@@ -267,6 +268,26 @@ func (m *MemoryStore) ApplyDebit(_ context.Context, req DebitRequest, canonicalM
 	return entry, m.accountLocked(req.OwnerID), nil
 }
 
+func (m *MemoryStore) expireHoldIfDueLocked(stored *storedHold, now time.Time) bool {
+	if stored.hold.Status != HoldReserved || stored.hold.ExpiresAt.After(now) {
+		return false
+	}
+	acct := m.ensureAccountLocked(stored.hold.OwnerID)
+	if acct.Reserved >= stored.hold.ReservedAmount {
+		acct.Reserved -= stored.hold.ReservedAmount
+	} else {
+		acct.Reserved = 0
+	}
+	acct.Available = acct.Balance - acct.Reserved
+
+	fin := now
+	stored.hold.Status = HoldExpired
+	stored.hold.FinalizedAt = &fin
+	stored.hold.UpdatedAt = now
+	delete(m.activeHolds, stored.hold.ID)
+	return true
+}
+
 func (m *MemoryStore) CreateHold(_ context.Context, req HoldRequest, canonicalMeta string, ttl time.Duration, now time.Time) (HoldResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -274,13 +295,17 @@ func (m *MemoryStore) CreateHold(_ context.Context, req HoldRequest, canonicalMe
 	hk := holdKey{ownerID: req.OwnerID, idempotencyKey: req.IdempotencyKey}
 	if existingID, exists := m.holdsByOwnerKey[hk]; exists {
 		stored := m.holdsByID[existingID]
-		// Check parameter parity against original hold request (ReservedAmount, MeterEventName, canonicalMeta).
-		if stored.hold.ReservedAmount != req.Amount && stored.hold.Amount != req.Amount {
+		// Check parameter parity against original hold request (ReservedAmount, MeterEventName, canonicalMeta, TTL).
+		if stored.hold.ReservedAmount != req.Amount {
 			return HoldResult{}, ErrIdempotencyConflict
 		}
 		if stored.hold.MeterEventName != req.MeterEventName || stored.canonicalMeta != canonicalMeta {
 			return HoldResult{}, ErrIdempotencyConflict
 		}
+		if stored.originalTTL > 0 && ttl > 0 && stored.originalTTL != ttl {
+			return HoldResult{}, ErrIdempotencyConflict
+		}
+		m.expireHoldIfDueLocked(stored, now)
 		if stored.hold.Status != HoldReserved {
 			return HoldResult{}, &Error{
 				Kind:    ErrKindInvalidHoldState,
@@ -294,7 +319,7 @@ func (m *MemoryStore) CreateHold(_ context.Context, req HoldRequest, canonicalMe
 	if acct.Balance-acct.Reserved < req.Amount {
 		return HoldResult{}, ErrInsufficientCredits
 	}
-	metadata, err := cloneMetadataChecked(req.Metadata)
+	metadata, err := decodeCanonicalMetadata(canonicalMeta, req.Metadata)
 	if err != nil {
 		return HoldResult{}, err
 	}
@@ -318,6 +343,7 @@ func (m *MemoryStore) CreateHold(_ context.Context, req HoldRequest, canonicalMe
 	stored := &storedHold{
 		hold:          hold,
 		canonicalMeta: canonicalMeta,
+		originalTTL:   ttl,
 	}
 	m.holdsByID[holdID] = stored
 	m.activeHolds[holdID] = stored
@@ -343,6 +369,7 @@ func (m *MemoryStore) ExtendHold(_ context.Context, ownerID, holdID string, extr
 	if !ok || stored.hold.OwnerID != ownerID {
 		return Hold{}, ErrNotFound
 	}
+	m.expireHoldIfDueLocked(stored, now)
 	if stored.hold.Status != HoldReserved {
 		return Hold{}, &Error{
 			Kind:    ErrKindInvalidHoldState,
@@ -366,6 +393,7 @@ func (m *MemoryStore) SettleHold(_ context.Context, ownerID, holdID string, actu
 		return Hold{}, LedgerEntry{}, ErrNotFound
 	}
 
+	m.expireHoldIfDueLocked(stored, now)
 	switch stored.hold.Status {
 	case HoldSettled:
 		want := stored.hold.ReservedAmount
@@ -459,6 +487,7 @@ func (m *MemoryStore) ReleaseHold(_ context.Context, ownerID, holdID string, now
 		return Hold{}, ErrNotFound
 	}
 
+	m.expireHoldIfDueLocked(stored, now)
 	switch stored.hold.Status {
 	case HoldReleased, HoldExpired:
 		return cloneHold(stored.hold), nil
@@ -523,11 +552,17 @@ func (m *MemoryStore) ReleaseExpiredHolds(_ context.Context, limit int, now time
 	return released, nil
 }
 
-func (m *MemoryStore) ClaimOutbox(_ context.Context, batchSize, maxAttempts int, lease time.Duration, now time.Time) ([]ClaimedOutboxEvent, error) {
+func (m *MemoryStore) ClaimOutbox(ctx context.Context, batchSize, maxAttempts int, lease time.Duration, now time.Time) ([]ClaimedOutboxEvent, error) {
+	claimed, _, err := m.claimOutboxDetailed(ctx, batchSize, maxAttempts, lease, now)
+	return claimed, err
+}
+
+func (m *MemoryStore) claimOutboxDetailed(_ context.Context, batchSize, maxAttempts int, lease time.Duration, now time.Time) ([]ClaimedOutboxEvent, int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	var ready []*storedOutbox
+	deadLettered := 0
 	for id, row := range m.pendingOutbox {
 		if row.event.Status != OutboxPending {
 			delete(m.pendingOutbox, id)
@@ -546,6 +581,7 @@ func (m *MemoryStore) ClaimOutbox(_ context.Context, batchSize, maxAttempts int,
 			}
 			delete(m.pendingOutbox, id)
 			m.failedOutbox[id] = row
+			deadLettered++
 			continue
 		}
 		ready = append(ready, row)
@@ -570,7 +606,7 @@ func (m *MemoryStore) ClaimOutbox(_ context.Context, batchSize, maxAttempts int,
 		ev.Metadata = cloneMetadata(ev.Metadata)
 		claimed = append(claimed, ClaimedOutboxEvent{Event: ev, ClaimToken: token})
 	}
-	return claimed, nil
+	return claimed, deadLettered, nil
 }
 
 func (m *MemoryStore) CompleteOutbox(_ context.Context, id int64, claimToken string, now time.Time) (bool, error) {
@@ -605,14 +641,14 @@ func (m *MemoryStore) FailOutbox(_ context.Context, id int64, claimToken, errMsg
 		m.failedOutbox[id] = row
 		return true, true, nil
 	}
-	shift := row.event.Attempts - 1
-	if shift < 0 {
-		shift = 0
+	delay := backoffBase
+	for i := 1; i < row.event.Attempts; i++ {
+		if delay >= maxBackoff/2 {
+			delay = maxBackoff
+			break
+		}
+		delay *= 2
 	}
-	if shift > 12 {
-		shift = 12
-	}
-	delay := backoffBase * time.Duration(1<<shift)
 	if delay > maxBackoff {
 		delay = maxBackoff
 	}
